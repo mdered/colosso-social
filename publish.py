@@ -49,14 +49,14 @@ def call(method, path, token, **params):
 
 def wait_ready(container, token):
     time.sleep(10)
-    for _ in range(15):                                       # up to 5 minutes, one check every 20 s
+    for _ in range(20):                                       # up to ~6.5 minutes, one check every 20 s
         status = call("GET", container, token, fields="status_code").get("status_code")
         if status == "FINISHED":
             return
         if status in ("ERROR", "EXPIRED"):
             raise RuntimeError(f"container {container}: {status}")
         time.sleep(20)                                            # few, spaced checks: Meta limits API calls
-    raise RuntimeError(f"container {container}: not ready after 5 minutes")
+    raise RuntimeError(f"container {container}: not ready after 6.5 minutes")
 
 
 def check_image(url):
@@ -67,18 +67,37 @@ def check_image(url):
             raise RuntimeError(f"{url}: HTTP {r.status}, {kind}")
 
 
+def check_video(url):
+    req = urllib.request.Request(url, method="HEAD")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        kind = r.headers.get("Content-Type", "")
+        if r.status != 200 or not any(k in kind for k in ("mp4", "video", "octet-stream")):
+            raise RuntimeError(f"{url}: HTTP {r.status}, {kind}")
+
+
 def publish(item, ig_user, token):
-    urls = [BASE_URL + p for p in item["images"]]
-    if len(urls) == 1:
-        parent = call("POST", f"{ig_user}/media", token, image_url=urls[0], caption=item["caption"])["id"]
+    if "video" in item:
+        params = {
+            "media_type": "REELS",
+            "video_url": BASE_URL + item["video"],
+            "caption": item["caption"],
+            "share_to_feed": "true",
+        }
+        if item.get("thumb_offset") is not None:
+            params["thumb_offset"] = str(item["thumb_offset"])
+        parent = call("POST", f"{ig_user}/media", token, **params)["id"]
     else:
-        children = []
-        for url in urls:
-            child = call("POST", f"{ig_user}/media", token, image_url=url, is_carousel_item="true")["id"]
-            wait_ready(child, token)
-            children.append(child)
-        parent = call("POST", f"{ig_user}/media", token, media_type="CAROUSEL",
-                      children=",".join(children), caption=item["caption"])["id"]
+        urls = [BASE_URL + p for p in item["images"]]
+        if len(urls) == 1:
+            parent = call("POST", f"{ig_user}/media", token, image_url=urls[0], caption=item["caption"])["id"]
+        else:
+            children = []
+            for url in urls:
+                child = call("POST", f"{ig_user}/media", token, image_url=url, is_carousel_item="true")["id"]
+                wait_ready(child, token)
+                children.append(child)
+            parent = call("POST", f"{ig_user}/media", token, media_type="CAROUSEL",
+                          children=",".join(children), caption=item["caption"])["id"]
     wait_ready(parent, token)
     return call("POST", f"{ig_user}/media_publish", token, creation_id=parent)["id"]
 
@@ -123,10 +142,14 @@ def main():
         try:
             if len(item["caption"]) > CAPTION_LIMIT:
                 raise RuntimeError(f"caption is {len(item['caption'])} characters (limit {CAPTION_LIMIT})")
-            for p in item["images"]:
-                check_image(BASE_URL + p)
+            if "video" in item:
+                check_video(BASE_URL + item["video"])
+            else:
+                for p in item["images"]:
+                    check_image(BASE_URL + p)
             if not is_live(acc):
-                print(f"would publish {item['id']} to {acc}: {len(item['images'])} image(s), caption {len(item['caption'])} chars")
+                desc = f"1 reel ({item['video']})" if "video" in item else f"{len(item['images'])} image(s)"
+                print(f"would publish {item['id']} to {acc}: {desc}, caption {len(item['caption'])} chars")
                 continue
             if published_on_github(item["id"]):
                 print(f"skip {item['id']}: already published (latest state on GitHub)")
